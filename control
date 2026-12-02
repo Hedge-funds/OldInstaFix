@@ -1,0 +1,8 @@
+Package: com.oldinstafix.tls
+Name: OldInstaFix
+Version: 0.1.0
+Architecture: iphoneos-arm
+Description: Corrects the TLS certificate purpose in Instagram 75.0 build 135054585.
+Maintainer: OldInstaFix
+Section: Tweaks
+Depends: mobilesubstrate, firmware (>= 9.0)

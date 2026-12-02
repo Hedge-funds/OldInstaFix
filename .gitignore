@@ -1,0 +1,16 @@
+/.theos/
+/packages/
+/diagnostics/
+*.bak*
+*.debug_bak*
+*.deb
+*.dylib
+*.o
+*.log
+*.ipa
+*.p12
+*.pem
+*.key
+.env
+.env.*
+.DS_Store
