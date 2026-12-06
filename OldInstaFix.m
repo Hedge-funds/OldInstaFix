@@ -42,10 +42,64 @@ static NSError *OIFWebLoginError(NSString *message) {
                            userInfo:@{NSLocalizedDescriptionKey: message}];
 }
 
+static const void *kOIFLoginBtnKey = &kOIFLoginBtnKey;
+
+static UIButton *OIFFindLoginButtonInView(UIView *view) {
+    if (!view || view.hidden || view.alpha < 0.01f) return nil;
+    if ([view isKindOfClass:[UIButton class]]) {
+        UIButton *btn = (UIButton *)view;
+        NSString *t = [[btn titleForState:UIControlStateNormal] ?: btn.currentTitle ?: @"" lowercaseString];
+        if ([t isEqualToString:@"войти"] || [t isEqualToString:@"log in"] || [t isEqualToString:@"sign in"]) {
+            return btn;
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        UIButton *found = OIFFindLoginButtonInView(sub);
+        if (found) return found;
+    }
+    return nil;
+}
+
 static void OIFSetLoginSubmitting(id controller, BOOL submitting) {
+    if (!controller) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            OIFSetLoginSubmitting(controller, submitting);
+        });
+        return;
+    }
     SEL selector = sel_registerName("setIsSubmitting:");
     if ([controller respondsToSelector:selector]) {
         ((void (*)(id, SEL, BOOL))objc_msgSend)(controller, selector, submitting);
+    }
+    if (![controller isKindOfClass:[UIViewController class]]) return;
+    UIViewController *vc = (UIViewController *)controller;
+    UIButton *btn = objc_getAssociatedObject(vc, kOIFLoginBtnKey);
+    if (!btn && vc.isViewLoaded) {
+        btn = OIFFindLoginButtonInView(vc.view);
+        if (btn) objc_setAssociatedObject(vc, kOIFLoginBtnKey, btn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (!btn) return;
+    UIActivityIndicatorView *sp = (UIActivityIndicatorView *)[btn viewWithTag:759901];
+    if (submitting) {
+        btn.userInteractionEnabled = NO;
+        btn.titleLabel.alpha = 0.0f;
+        if (!sp) {
+            sp = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhite];
+            sp.tag = 759901;
+            sp.hidesWhenStopped = YES;
+            sp.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
+                                  UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+            [btn addSubview:sp];
+        }
+        sp.center = CGPointMake(CGRectGetMidX(btn.bounds), CGRectGetMidY(btn.bounds));
+        [sp startAnimating];
+    } else {
+        [sp stopAnimating];
+        [sp removeFromSuperview];
+        btn.titleLabel.alpha = 1.0f;
+        btn.userInteractionEnabled = YES;
+        objc_setAssociatedObject(vc, kOIFLoginBtnKey, nil, OBJC_ASSOCIATION_ASSIGN);
     }
 }
 
@@ -82,27 +136,59 @@ static void FinishWebLogin(id controller, NSDictionary *userObj, NSError *err) {
 }
 
 static void CompleteWithUserId(id controller, NSString *uid, NSString *username) {
-    NSDictionary *fallbackUser = @{
-        @"pk": @([uid longLongValue]),
-        @"username": username ?: @"",
-        @"full_name": username ?: @"",
-        @"is_private": @NO,
-    };
-    NSString *csrf = CookieValue(@"csrftoken") ?: @"";
-    NSString *infoURL = [NSString stringWithFormat:@"https://i.instagram.com/api/v1/users/%@/info/", uid];
-    NSMutableURLRequest *infoReq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:infoURL]];
-    [infoReq setValue:kWebUA forHTTPHeaderField:@"User-Agent"];
-    [infoReq setValue:@"936619743392459" forHTTPHeaderField:@"X-IG-App-ID"];
-    if (csrf.length) [infoReq setValue:csrf forHTTPHeaderField:@"X-CSRFToken"];
-    [infoReq setValue:@"https://www.instagram.com/" forHTTPHeaderField:@"Referer"];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+        NSMutableDictionary *userObj = [@{
+            @"pk": uid ?: @"",
+            @"id": uid ?: @"",
+            @"username": username ?: @"",
+            @"full_name": username ?: @"",
+            @"is_private": @NO,
+        } mutableCopy];
 
-    [[[NSURLSession sharedSession] dataTaskWithRequest:infoReq completionHandler:^(NSData *d3, NSURLResponse *r3, NSError *e3) {
-        NSHTTPURLResponse *hr3 = (NSHTTPURLResponse *)r3;
-        NSDictionary *j3 = d3 ? [NSJSONSerialization JSONObjectWithData:d3 options:0 error:nil] : nil;
-        NSDictionary *userObj = ([j3 isKindOfClass:[NSDictionary class]] && [j3[@"user"] isKindOfClass:[NSDictionary class]]) ? j3[@"user"] : fallbackUser;
-        WebLog(@"UserInfo HTTP %ld usedFallback=%d uid=%@", (long)hr3.statusCode, (userObj == fallbackUser), uid);
-        FinishWebLogin(controller, userObj, nil);
-    }] resume];
+        if (username.length) {
+            NSDictionary *hdrs = @{
+                @"User-Agent": kWebUA,
+                @"X-IG-App-ID": @"936619743392459",
+                @"X-ASBD-ID": @"129477",
+                @"X-Requested-With": @"XMLHttpRequest",
+                @"Referer": @"https://www.instagram.com/"
+            };
+            NSInteger st = 0;
+            NSError *err = nil;
+            NSString *path = [NSString stringWithFormat:@"/api/v1/users/web_profile_info/?username=%@", FormEncode(username)];
+            NSData *raw = OIFWebRequest(@"GET", path, nil, nil, hdrs, &st, &err);
+            id parsed = (st == 200 && raw.length) ? [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil] : nil;
+            NSDictionary *wu = ([parsed isKindOfClass:[NSDictionary class]] &&
+                                [parsed[@"data"] isKindOfClass:[NSDictionary class]] &&
+                                [parsed[@"data"][@"user"] isKindOfClass:[NSDictionary class]])
+                                ? parsed[@"data"][@"user"] : nil;
+            if (uid.length && [[wu[@"id"] description] isEqualToString:uid]) {
+                if ([wu[@"username"] isKindOfClass:[NSString class]]) userObj[@"username"] = wu[@"username"];
+                if ([wu[@"full_name"] isKindOfClass:[NSString class]]) userObj[@"full_name"] = wu[@"full_name"];
+                if ([wu[@"biography"] isKindOfClass:[NSString class]]) userObj[@"biography"] = wu[@"biography"];
+                NSString *hdPic = ([wu[@"profile_pic_url_hd"] isKindOfClass:[NSString class]] && [(NSString *)wu[@"profile_pic_url_hd"] length])
+                    ? wu[@"profile_pic_url_hd"] : nil;
+                NSString *regPic = ([wu[@"profile_pic_url"] isKindOfClass:[NSString class]] && [(NSString *)wu[@"profile_pic_url"] length])
+                    ? wu[@"profile_pic_url"] : nil;
+                if (hdPic ?: regPic) userObj[@"profile_pic_url"] = hdPic ?: regPic;
+                if (hdPic) {
+                    userObj[@"hd_profile_pic_url_info"] = @{@"url": hdPic, @"width": @320, @"height": @320};
+                }
+                if (wu[@"is_private"]) userObj[@"is_private"] = wu[@"is_private"];
+                if (wu[@"is_verified"]) userObj[@"is_verified"] = wu[@"is_verified"];
+                if ([wu[@"edge_followed_by"] isKindOfClass:[NSDictionary class]] && wu[@"edge_followed_by"][@"count"]) {
+                    userObj[@"follower_count"] = wu[@"edge_followed_by"][@"count"];
+                }
+                if ([wu[@"edge_follow"] isKindOfClass:[NSDictionary class]] && wu[@"edge_follow"][@"count"]) {
+                    userObj[@"following_count"] = wu[@"edge_follow"][@"count"];
+                }
+                if ([wu[@"edge_owner_to_timeline_media"] isKindOfClass:[NSDictionary class]] && wu[@"edge_owner_to_timeline_media"][@"count"]) {
+                    userObj[@"media_count"] = wu[@"edge_owner_to_timeline_media"][@"count"];
+                }
+            }
+        }
+        FinishWebLogin(controller, [userObj copy], nil);
+    });
 }
 
 
@@ -434,7 +520,9 @@ static BOOL OIFIsHEICURL(NSString *u) {
     if (![u isKindOfClass:[NSString class]] || !u.length) return NO;
     NSString *low = [u lowercaseString];
     return ([low rangeOfString:@".heic"].location != NSNotFound ||
-            [low rangeOfString:@".heif"].location != NSNotFound);
+            [low rangeOfString:@".heif"].location != NSNotFound ||
+            [low rangeOfString:@".avif"].location != NSNotFound ||
+            [low rangeOfString:@"format=avif"].location != NSNotFound);
 }
 
 static NSDictionary *OIFOptimizeImageVersionsMaxRes(NSDictionary *iv2) {
@@ -528,10 +616,10 @@ static NSDictionary *OIFOptimizeMediaForIPad2(NSDictionary *rawItem, NSDictionar
         NSString *dashInfo = @"no_dash";
         if (rawDash.length) {
             NSString *filtered = OIFFilterDASHManifestMaxH264(rawDash, &dashDur, &dashInfo);
-            if (([srcTag isEqualToString:@"story"] || [srcTag isEqualToString:@"reels"]) && hasVV) {
-                // Stories: play clean muxed progressive H.264+AAC MP4 (avoids 2018 FNF DASH premature EOF at 0.07s)
+            if ([vvInfo hasPrefix:@"1("]) {
+                // Play clean muxed progressive H.264+AAC MP4 (avoids 2018 FNF DASH stalls & loop jitter)
                 [m removeObjectForKey:@"video_dash_manifest"];
-                dashInfo = @"story_prog_mp4";
+                dashInfo = @"prog_mp4";
             } else if (filtered.length) {
                 m[@"video_dash_manifest"] = filtered;
             } else {
@@ -620,6 +708,13 @@ static void (*originalMainFeedSuccess)(id, SEL, id, id);
 static void (*originalMainFeedFailure)(id, SEL, id, id, id, id);
 
 static NSString *AnyIGCookieValue(NSString *name);
+
+static BOOL OIFUsableInstagramCookie(NSHTTPCookie *cookie, NSDate *now) {
+    NSString *domain = cookie.domain.lowercaseString;
+    BOOL instagram = [domain isEqualToString:@"instagram.com"] || [domain hasSuffix:@".instagram.com"];
+    NSDate *expiration = cookie.expiresDate;
+    return instagram && cookie.value.length && (!expiration || [expiration compare:now] == NSOrderedDescending);
+}
 static NSDictionary *OIFGraphQLQuery(NSString *friendlyName, NSString *docID, NSDictionary *variables, NSInteger *outCode);
 static BOOL gOIFDidShowColdCache = NO;
 
@@ -723,15 +818,7 @@ static void InjectWebFeedIntoMain(id networkSource, id requestConfig) {
     WebLog(@"NativeFeed: fetching web feed for IGMainFeedNetworkSource...");
     @try {
         NSHTTPCookieStorage *sys = [NSHTTPCookieStorage sharedHTTPCookieStorage];
-        BOOL hasSysSession = NO;
-        for (NSHTTPCookie *c in [sys cookies]) {
-            if ([c.domain rangeOfString:@"instagram.com" options:NSCaseInsensitiveSearch].location != NSNotFound &&
-                [c.name isEqualToString:@"sessionid"] && c.value.length) {
-                hasSysSession = YES;
-                break;
-            }
-        }
-        if (!hasSysSession) {
+        if (!AnyIGCookieValue(@"sessionid").length) {
             id us = nil;
             @try { us = [networkSource valueForKey:@"userSession"]; } @catch (NSException *e) {}
             if (!us) {
@@ -748,8 +835,11 @@ static void InjectWebFeedIntoMain(id networkSource, id requestConfig) {
             } else if (cm && [cm respondsToSelector:@selector(cookiesForURL:)]) {
                 igCookies = ((NSArray *(*)(id, SEL, id))objc_msgSend)(cm, @selector(cookiesForURL:), [NSURL URLWithString:@"https://i.instagram.com/"]);
             }
+            NSDate *now = [NSDate date];
             for (NSHTTPCookie *c in igCookies) {
-                if ([c isKindOfClass:[NSHTTPCookie class]] && c.value.length) [sys setCookie:c];
+                if ([c isKindOfClass:[NSHTTPCookie class]] && OIFUsableInstagramCookie(c, now)) {
+                    [sys setCookie:c];
+                }
             }
             WebLog(@"NativeFeed: synced %lu cookies from IGUserCookieManager", (unsigned long)igCookies.count);
         }
@@ -879,21 +969,62 @@ static NSCache *gOIFImageCache = nil;
 static NSURLSession *gOIFImageSession = nil;
 static _Atomic(int) gOIFImgLogCount = 0;
 
-static NSURL *ExtractURLFromSpecifier(id spec) {
-    if (!spec) return nil;
-    id val = nil;
-    for (NSString *selName in @[@"url", @"URL", @"imageURL"]) {
+static NSURL *ExtractURLFromSpecifierDepth(id spec, int depth) {
+    if (!spec || depth > 3) return nil;
+    if ([spec isKindOfClass:[NSURL class]]) return (NSURL *)spec;
+    if ([spec isKindOfClass:[NSString class]] && [(NSString *)spec length]) {
+        return [NSURL URLWithString:(NSString *)spec];
+    }
+    for (NSString *selName in @[@"url", @"URL", @"imageURL", @"photoImageURL", @"originalURL"]) {
         SEL sel = sel_registerName(selName.UTF8String);
         if ([spec respondsToSelector:sel]) {
-            val = ((id (*)(id, SEL))objc_msgSend)(spec, sel);
-            if (val) break;
+            id val = ((id (*)(id, SEL))objc_msgSend)(spec, sel);
+            if (val && val != spec) {
+                NSURL *u = ExtractURLFromSpecifierDepth(val, depth + 1);
+                if (u) return u;
+            }
         }
     }
-    if ([val isKindOfClass:[NSURL class]]) return (NSURL *)val;
-    if ([val isKindOfClass:[NSString class]] && [(NSString *)val length]) {
-        return [NSURL URLWithString:(NSString *)val];
-    }
     return nil;
+}
+
+static NSURL *ExtractURLFromSpecifier(id spec) {
+    return ExtractURLFromSpecifierDepth(spec, 0);
+}
+
+static UIImage *OIFRenderCrispAvatar(UIImage *img, CGSize ptSize) {
+    if (!img || !img.CGImage || ptSize.width < 12.0f || ptSize.height < 12.0f) return nil;
+    CGFloat scale = 2.0f;
+    size_t pw = (size_t)lrintf(ptSize.width * scale);
+    size_t ph = (size_t)lrintf(ptSize.height * scale);
+    if (pw == 0 || ph == 0) return nil;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) return nil;
+    CGContextRef ctx = CGBitmapContextCreate(NULL, pw, ph, 8, pw * 4, cs,
+                                             kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return nil;
+    CGContextSetAllowsAntialiasing(ctx, true);
+    CGContextSetShouldAntialias(ctx, true);
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGRect rect = CGRectMake(0, 0, (CGFloat)pw, (CGFloat)ph);
+    CGContextAddEllipseInRect(ctx, rect);
+    CGContextClip(ctx);
+    CGImageRef cg = img.CGImage;
+    CGFloat iw = (CGFloat)CGImageGetWidth(cg);
+    CGFloat ih = (CGFloat)CGImageGetHeight(cg);
+    if (iw > 0 && ih > 0) {
+        CGFloat s = MAX((CGFloat)pw / iw, (CGFloat)ph / ih);
+        CGFloat dw = iw * s;
+        CGFloat dh = ih * s;
+        CGContextDrawImage(ctx, CGRectMake(((CGFloat)pw - dw) * 0.5f, ((CGFloat)ph - dh) * 0.5f, dw, dh), cg);
+    }
+    CGImageRef outCG = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!outCG) return nil;
+    UIImage *res = [UIImage imageWithCGImage:outCG scale:scale orientation:UIImageOrientationUp];
+    CGImageRelease(outCG);
+    return res;
 }
 
 static UIImage *ApplyImageProcessor(id imageView, UIImage *img) {
@@ -901,6 +1032,17 @@ static UIImage *ApplyImageProcessor(id imageView, UIImage *img) {
     id proc = [imageView respondsToSelector:sel_registerName("imageProcessor")] ?
         ((id (*)(id, SEL))objc_msgSend)(imageView, sel_registerName("imageProcessor")) : nil;
     if (!proc) return img;
+    if ([imageView isKindOfClass:[UIView class]]) {
+        CGSize sz = ((UIView *)imageView).bounds.size;
+        NSString *pCls = NSStringFromClass([proc class]) ?: @"";
+        BOOL isRound = ([pCls rangeOfString:@"Round" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                        [pCls rangeOfString:@"Circle" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                        [pCls rangeOfString:@"Profile" options:NSCaseInsensitiveSearch].location != NSNotFound);
+        if (isRound && sz.width >= 16.0f && sz.width <= 96.0f && fabs(sz.width - sz.height) <= 4.0f) {
+            UIImage *crisp = OIFRenderCrispAvatar(img, sz);
+            if (crisp) return crisp;
+        }
+    }
     for (NSString *selName in @[@"processedImageFromDecodedImage:", @"processedImageFromImage:"]) {
         SEL sel = sel_registerName(selName.UTF8String);
         if ([proc respondsToSelector:sel]) {
@@ -981,15 +1123,22 @@ static void NotifyRemoteImageDelegate(id imageView, unsigned int source) {
     }
 }
 
+static const void *kOIFImageTaskKey = &kOIFImageTaskKey;
+
 static void OIFEnsureImageCacheAndSession(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         gOIFImageCache = [[NSCache alloc] init];
-        gOIFImageCache.countLimit = 45;
-        gOIFImageCache.totalCostLimit = 24 * 1024 * 1024;
+        gOIFImageCache.countLimit = 60;
+        gOIFImageCache.totalCostLimit = 28 * 1024 * 1024;
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         cfg.timeoutIntervalForRequest = 15.0;
-        cfg.HTTPMaximumConnectionsPerHost = 4;
+        cfg.timeoutIntervalForResource = 30.0;
+        cfg.HTTPMaximumConnectionsPerHost = 6;
+        cfg.HTTPAdditionalHeaders = @{
+            @"User-Agent": kWebUA,
+            @"Accept": @"image/jpeg,image/png,image/webp,*/*"
+        };
         gOIFImageSession = [NSURLSession sessionWithConfiguration:cfg];
     });
 }
@@ -1029,41 +1178,36 @@ static UIImage *OIFPredecodeImageBG(UIImage *img) {
     return out ?: img;
 }
 
-static void HookedSetImageSpecifier(id self, SEL _cmd, id spec) {
-    if (origSetImageSpecifier) {
-        origSetImageSpecifier(self, _cmd, spec);
+static void OIFApplyCrispLayerFilterIfAvatar(id viewObj) {
+    if ([viewObj isKindOfClass:[UIView class]]) {
+        CGSize sz = ((UIView *)viewObj).bounds.size;
+        if (sz.width > 0 && sz.width <= 120.0f && sz.height > 0 && sz.height <= 120.0f) {
+            ((UIView *)viewObj).layer.minificationFilter = @"trilinear";
+            ((UIView *)viewObj).layer.minificationFilterBias = -0.25f;
+        }
     }
-    NSURL *url = ExtractURLFromSpecifier(spec);
-    NSString *urlStr = url.absoluteString;
-    objc_setAssociatedObject(self, kOIFImageURLKey, urlStr, OBJC_ASSOCIATION_COPY_NONATOMIC);
-    if (!urlStr.length) return;
+}
 
-    if ([self respondsToSelector:sel_registerName("cancelImageLoad")]) {
-        ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("cancelImageLoad"));
-    }
-
-    OIFEnsureImageCacheAndSession();
-
-    UIImage *cached = [gOIFImageCache objectForKey:urlStr];
-    if (cached) {
-        ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(setImage:), ApplyImageProcessor(self, cached));
-        __weak id weakCachedSelf = self;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            id strongSelf = weakCachedSelf;
-            if (!strongSelf) return;
-            NSString *cur = objc_getAssociatedObject(strongSelf, kOIFImageURLKey);
-            if ([cur isEqualToString:urlStr]) {
-                NotifyRemoteImageDelegate(strongSelf, 1u);
-            }
-        });
-        return;
-    }
-
-    __weak id weakSelf = self;
-    [[gOIFImageSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+static void OIFStartRemoteImageFetch(id targetView, NSURL *url, NSString *urlStr, int attempt) {
+    if (!targetView || !url || !urlStr.length) return;
+    __weak id weakSelf = targetView;
+    NSURLSessionDataTask *task = [gOIFImageSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (err && err.code == NSURLErrorCancelled) return;
+        NSInteger status = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 200;
         int n = atomic_fetch_add(&gOIFImgLogCount, 1);
-        if (err || data.length == 0) {
-            WebLog(@"IMG_FAIL err=%@ url=%@", err.localizedDescription, urlStr);
+        if (err || status != 200 || data.length == 0) {
+            if (attempt < 2) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    id strongSelf = weakSelf;
+                    if (!strongSelf) return;
+                    NSString *cur = objc_getAssociatedObject(strongSelf, kOIFImageURLKey);
+                    if ([cur isEqualToString:urlStr]) {
+                        OIFStartRemoteImageFetch(strongSelf, url, urlStr, attempt + 1);
+                    }
+                });
+                return;
+            }
+            WebLog(@"IMG_FAIL http=%ld err=%@ url=%@", (long)status, err.localizedDescription, urlStr);
             return;
         }
         UIImage *img = [UIImage imageWithData:data];
@@ -1084,19 +1228,262 @@ static void HookedSetImageSpecifier(id self, SEL _cmd, id spec) {
             if (!strongSelf) return;
             NSString *cur = objc_getAssociatedObject(strongSelf, kOIFImageURLKey);
             if ([cur isEqualToString:urlStr]) {
+                OIFApplyCrispLayerFilterIfAvatar(strongSelf);
                 ((void (*)(id, SEL, id))objc_msgSend)(strongSelf, @selector(setImage:), ApplyImageProcessor(strongSelf, img));
                 NotifyRemoteImageDelegate(strongSelf, 3u);
             }
         });
-    }] resume];
+    }];
+    objc_setAssociatedObject(targetView, kOIFImageTaskKey, task, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [task resume];
+}
+
+static void (*origSetImageURL)(id, SEL, id) = NULL;
+static void (*origSetImageURLModule)(id, SEL, id, id) = NULL;
+static void (*origIGImgViewSetSpec)(id, SEL, id) = NULL;
+
+static void OIFLoadImageURLIntoView(id self, NSURL *url) {
+    NSURLSessionDataTask *prevTask = objc_getAssociatedObject(self, kOIFImageTaskKey);
+    if (prevTask) {
+        [prevTask cancel];
+        objc_setAssociatedObject(self, kOIFImageTaskKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    NSString *urlStr = [url isKindOfClass:[NSURL class]] ? url.absoluteString :
+                       ([url isKindOfClass:[NSString class]] ? (NSString *)url : nil);
+    NSURL *realURL = [url isKindOfClass:[NSURL class]] ? url :
+                     (urlStr.length ? [NSURL URLWithString:urlStr] : nil);
+    objc_setAssociatedObject(self, kOIFImageURLKey, urlStr, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    if (!realURL || !urlStr.length) return;
+
+    if ([self respondsToSelector:sel_registerName("cancelImageLoad")]) {
+        ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("cancelImageLoad"));
+    }
+
+    OIFEnsureImageCacheAndSession();
+
+    UIImage *cached = [gOIFImageCache objectForKey:urlStr];
+    if (cached) {
+        OIFApplyCrispLayerFilterIfAvatar(self);
+        ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(setImage:), ApplyImageProcessor(self, cached));
+        __weak id weakCachedSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            id strongSelf = weakCachedSelf;
+            if (!strongSelf) return;
+            NSString *cur = objc_getAssociatedObject(strongSelf, kOIFImageURLKey);
+            if ([cur isEqualToString:urlStr]) {
+                NotifyRemoteImageDelegate(strongSelf, 1u);
+            }
+        });
+        return;
+    }
+
+    OIFStartRemoteImageFetch(self, realURL, urlStr, 0);
+}
+
+static void HookedSetImageSpecifier(id self, SEL _cmd, id spec) {
+    if (origSetImageSpecifier) {
+        origSetImageSpecifier(self, _cmd, spec);
+    }
+    OIFLoadImageURLIntoView(self, ExtractURLFromSpecifier(spec));
+}
+
+static void HookedIGImgViewSetSpec(id self, SEL _cmd, id spec) {
+    if (origIGImgViewSetSpec) {
+        origIGImgViewSetSpec(self, _cmd, spec);
+    }
+    OIFLoadImageURLIntoView(self, ExtractURLFromSpecifier(spec));
+}
+
+static void HookedSetImageURL(id self, SEL _cmd, id url) {
+    if (origSetImageURL) {
+        origSetImageURL(self, _cmd, url);
+    }
+    OIFLoadImageURLIntoView(self, url);
+}
+
+static void HookedSetImageURLModule(id self, SEL _cmd, id url, id mod) {
+    if (origSetImageURLModule) {
+        origSetImageURLModule(self, _cmd, url, mod);
+    }
+    OIFLoadImageURLIntoView(self, url);
+}
+
+static id (*origIGPhotoTypedURLForWidth)(id, SEL, CGFloat) = NULL;
+static id (*origIGPhotoURLForWidth)(id, SEL, CGFloat) = NULL;
+
+static id OIFBestFallbackImageURLForPhoto(id photo) {
+    if (!photo) return nil;
+    NSArray *arr = nil;
+    Ivar ivProc = class_getInstanceVariable([photo class], "_processedImageVersions");
+    if (ivProc) {
+        id v = object_getIvar(photo, ivProc);
+        if ([v isKindOfClass:[NSArray class]] && [(NSArray *)v count] > 0) arr = (NSArray *)v;
+    }
+    if (!arr) {
+        Ivar ivOrig = class_getInstanceVariable([photo class], "_originalImageVersions");
+        if (ivOrig) {
+            id v = object_getIvar(photo, ivOrig);
+            if ([v isKindOfClass:[NSArray class]] && [(NSArray *)v count] > 0) arr = (NSArray *)v;
+        }
+    }
+    if (!arr && [photo respondsToSelector:sel_registerName("ascendingSizeImageURLs")]) {
+        id v = ((id (*)(id, SEL))objc_msgSend)(photo, sel_registerName("ascendingSizeImageURLs"));
+        if ([v isKindOfClass:[NSArray class]] && [(NSArray *)v count] > 0) arr = (NSArray *)v;
+    }
+    return arr.count > 0 ? arr.lastObject : nil;
+}
+
+static id HookedIGPhotoTypedURLForWidth(id self, SEL _cmd, CGFloat width) {
+    id res = origIGPhotoTypedURLForWidth ? origIGPhotoTypedURLForWidth(self, _cmd, width) : nil;
+    if (res) return res;
+    return OIFBestFallbackImageURLForPhoto(self);
+}
+
+static id HookedIGPhotoURLForWidth(id self, SEL _cmd, CGFloat width) {
+    id res = origIGPhotoURLForWidth ? origIGPhotoURLForWidth(self, _cmd, width) : nil;
+    if (res) return res;
+    id typed = OIFBestFallbackImageURLForPhoto(self);
+    return ExtractURLFromSpecifier(typed);
+}
+
+static void InstallIGPhotoFallbackHook(void) {
+    Class cls = objc_getClass("IGPhoto");
+    if (!cls) return;
+    Method mTyped = class_getInstanceMethod(cls, sel_registerName("imageTypedURLForWidth:"));
+    if (mTyped) {
+        origIGPhotoTypedURLForWidth = (id (*)(id, SEL, CGFloat))method_setImplementation(mTyped, (IMP)HookedIGPhotoTypedURLForWidth);
+    }
+    Method mURL = class_getInstanceMethod(cls, sel_registerName("imageURLForWidth:"));
+    if (mURL) {
+        origIGPhotoURLForWidth = (id (*)(id, SEL, CGFloat))method_setImplementation(mURL, (IMP)HookedIGPhotoURLForWidth);
+    }
 }
 
 static void InstallRemoteImageHook(void) {
     Class cls = objc_getClass("IGRemoteImageView");
     if (!cls) return;
     Method m = class_getInstanceMethod(cls, sel_registerName("setImageSpecifier:"));
-    if (!m) return;
-    origSetImageSpecifier = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)HookedSetImageSpecifier);
+    if (m) origSetImageSpecifier = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)HookedSetImageSpecifier);
+
+    Method mURL = class_getInstanceMethod(cls, sel_registerName("setImageURL:"));
+    if (mURL) origSetImageURL = (void (*)(id, SEL, id))method_setImplementation(mURL, (IMP)HookedSetImageURL);
+
+    Method mURLMod = class_getInstanceMethod(cls, sel_registerName("setImageURL:module:"));
+    if (mURLMod) origSetImageURLModule = (void (*)(id, SEL, id, id))method_setImplementation(mURLMod, (IMP)HookedSetImageURLModule);
+
+    Class imgCls = objc_getClass("IGImageView");
+    if (imgCls && imgCls != cls) {
+        Method m2 = class_getInstanceMethod(imgCls, sel_registerName("setImageSpecifier:"));
+        if (m2 && m2 != m) {
+            origIGImgViewSetSpec = (void (*)(id, SEL, id))method_setImplementation(m2, (IMP)HookedIGImgViewSetSpec);
+        }
+    }
+
+    Method mPrim = class_getInstanceMethod(cls, sel_registerName("setPrimaryImageSpecifier:secondaryImageSpecifier:"));
+    if (mPrim) {
+        static void (*origSetPrimSec)(id, SEL, id, id) = NULL;
+        origSetPrimSec = (void (*)(id, SEL, id, id))method_getImplementation(mPrim);
+        IMP impPrim = imp_implementationWithBlock(^(id selfObj, id prim, id sec) {
+            if (origSetPrimSec) origSetPrimSec(selfObj, sel_registerName("setPrimaryImageSpecifier:secondaryImageSpecifier:"), prim, sec);
+            NSURL *u = ExtractURLFromSpecifier(prim) ?: ExtractURLFromSpecifier(sec);
+            if (u) OIFLoadImageURLIntoView(selfObj, u);
+        });
+        method_setImplementation(mPrim, impPrim);
+    }
+
+    Class remoteCls = objc_getClass("IGRemoteImageView");
+    __block id (^resolveRemoteIV)(id, int) = nil;
+    __weak __block id (^weakResolve)(id, int) = nil;
+    resolveRemoteIV = ^id(id obj, int depth) {
+        if (!obj || depth > 4) return nil;
+        if (remoteCls && [obj isKindOfClass:remoteCls]) return obj;
+        for (NSString *selName in @[@"photoImageView", @"imageView"]) {
+            SEL s1 = sel_registerName(selName.UTF8String);
+            if ([obj respondsToSelector:s1]) {
+                id v = ((id (*)(id, SEL))objc_msgSend)(obj, s1);
+                if (v && v != obj) {
+                    id found = weakResolve ? weakResolve(v, depth + 1) : nil;
+                    if (found) return found;
+                }
+            }
+        }
+        if ([obj isKindOfClass:[UIView class]]) {
+            for (UIView *sub in ((UIView *)obj).subviews) {
+                id found = weakResolve ? weakResolve(sub, depth + 1) : nil;
+                if (found) return found;
+            }
+        }
+        return nil;
+    };
+    weakResolve = resolveRemoteIV;
+
+    void (^hookURLSettersOnClass)(Class) = ^(Class targetCls) {
+        if (!targetCls) return;
+        Method m1 = class_getInstanceMethod(targetCls, sel_registerName("setImageURL:"));
+        if (m1) {
+            IMP orig1 = method_getImplementation(m1);
+            IMP imp1 = imp_implementationWithBlock(^(id selfObj, id urlObj) {
+                ((void (*)(id, SEL, id))orig1)(selfObj, sel_registerName("setImageURL:"), urlObj);
+                NSURL *u = ExtractURLFromSpecifier(urlObj);
+                if (!u) return;
+                id rv = resolveRemoteIV(selfObj, 0);
+                if (rv) OIFLoadImageURLIntoView(rv, u);
+            });
+            method_setImplementation(m1, imp1);
+        }
+        Method m2 = class_getInstanceMethod(targetCls, sel_registerName("setImageURL:module:"));
+        if (m2) {
+            IMP orig2 = method_getImplementation(m2);
+            IMP imp2 = imp_implementationWithBlock(^(id selfObj, id urlObj, id mod) {
+                ((void (*)(id, SEL, id, id))orig2)(selfObj, sel_registerName("setImageURL:module:"), urlObj, mod);
+                NSURL *u = ExtractURLFromSpecifier(urlObj);
+                if (!u) return;
+                id rv = resolveRemoteIV(selfObj, 0);
+                if (rv) OIFLoadImageURLIntoView(rv, u);
+            });
+            method_setImplementation(m2, imp2);
+        }
+    };
+
+    InstallIGPhotoFallbackHook();
+    Class progCls = objc_getClass("IGImageProgressView");
+    hookURLSettersOnClass(progCls);
+    hookURLSettersOnClass(objc_getClass("IGFeedPhotoView"));
+
+    if (progCls) {
+        id (^getTargetIV)(id) = ^id(id selfObj) {
+            return resolveRemoteIV(selfObj, 0);
+        };
+
+        Method mp = class_getInstanceMethod(progCls, sel_registerName("setImageSpecifier:"));
+        if (mp) {
+            static void (*origProgSetSpec)(id, SEL, id) = NULL;
+            origProgSetSpec = (void (*)(id, SEL, id))method_getImplementation(mp);
+            IMP imp = imp_implementationWithBlock(^(id selfObj, id spec) {
+                if (origProgSetSpec) origProgSetSpec(selfObj, sel_registerName("setImageSpecifier:"), spec);
+                NSURL *u = ExtractURLFromSpecifier(spec);
+                if (!u) return;
+                id pv = getTargetIV(selfObj);
+                if (pv) OIFLoadImageURLIntoView(pv, u);
+            });
+            method_setImplementation(mp, imp);
+        }
+
+        Method mp2 = class_getInstanceMethod(progCls, sel_registerName("setPrimaryImageSpecifier:secondaryImageSpecifier:"));
+        if (mp2) {
+            static void (*origProgPrimSec)(id, SEL, id, id) = NULL;
+            origProgPrimSec = (void (*)(id, SEL, id, id))method_getImplementation(mp2);
+            IMP imp2 = imp_implementationWithBlock(^(id selfObj, id prim, id sec) {
+                if (origProgPrimSec) origProgPrimSec(selfObj, sel_registerName("setPrimaryImageSpecifier:secondaryImageSpecifier:"), prim, sec);
+                NSURL *u = ExtractURLFromSpecifier(prim) ?: ExtractURLFromSpecifier(sec);
+                if (!u) return;
+                id pv = getTargetIV(selfObj);
+                if (pv) OIFLoadImageURLIntoView(pv, u);
+            });
+            method_setImplementation(mp2, imp2);
+        }
+    }
     [[NSNotificationCenter defaultCenter] addObserverForName:@"OIFPreloadImageURLNotification" object:nil queue:nil usingBlock:^(NSNotification *n) {
         NSString *urlStr = [n.object isKindOfClass:[NSString class]] ? n.object : nil;
         if (!urlStr.length || !gOIFImageCache || !gOIFImageSession) return;
@@ -1450,7 +1837,7 @@ static id HookedNetStartRequest(id self, SEL cmd, id req, id policy, id cbQ,
             return [OIFDummyRequestToken new];
         }
         BOOL isImg = NO;
-        if (OIFIsCDNMediaRequest(req, u, &isImg)) {
+        if (OIFIsCDNMediaRequest(req, u, &isImg) || isImg) {
             id vidTok = OIFTryBridgeCDNVideo(req, cbQ, startH, respH, recvH, succH, failH);
             if (vidTok) return vidTok;
         } else if (u.host && !isImg &&
@@ -1490,9 +1877,9 @@ static _Atomic(int) gOIFBridgeSigLog = 0;
 
 static NSString *AnyIGCookieValue(NSString *name) {
     NSHTTPCookieStorage *storage = [NSHTTPCookieStorage sharedHTTPCookieStorage];
+    NSDate *now = [NSDate date];
     for (NSHTTPCookie *c in [storage cookies]) {
-        if ([c.domain rangeOfString:@"instagram.com" options:NSCaseInsensitiveSearch].location != NSNotFound &&
-            [c.name isEqualToString:name] && c.value.length) {
+        if ([c.name isEqualToString:name] && OIFUsableInstagramCookie(c, now)) {
             return c.value;
         }
     }
@@ -1535,6 +1922,19 @@ static id NormalizeV75JSON(id obj) {
         }];
         if (!d[@"pk"] && [d[@"id"] isKindOfClass:[NSString class]] && [d[@"username"] isKindOfClass:[NSString class]]) {
             d[@"pk"] = d[@"id"];
+        }
+        if ([d[@"profile_pic_url"] isKindOfClass:[NSString class]]) {
+            NSString *hdURL = nil;
+            if ([d[@"profile_pic_url_hd"] isKindOfClass:[NSString class]] && [(NSString *)d[@"profile_pic_url_hd"] length]) {
+                hdURL = d[@"profile_pic_url_hd"];
+            } else if ([d[@"hd_profile_pic_url_info"] isKindOfClass:[NSDictionary class]] &&
+                       [d[@"hd_profile_pic_url_info"][@"url"] isKindOfClass:[NSString class]] &&
+                       [(NSString *)d[@"hd_profile_pic_url_info"][@"url"] length]) {
+                hdURL = d[@"hd_profile_pic_url_info"][@"url"];
+            }
+            if (hdURL.length) {
+                d[@"profile_pic_url"] = hdURL;
+            }
         }
         if ([d[@"image_versions2"] isKindOfClass:[NSDictionary class]]) {
             NSArray *cands = [d[@"image_versions2"][@"candidates"] isKindOfClass:[NSArray class]] ? d[@"image_versions2"][@"candidates"] : nil;
@@ -4420,6 +4820,11 @@ static id OIFTryBridgeRequest(id req, id cbQ, id startH, id respH, id recvH, id 
         postParams = OIFExtractRequestParams(req);
         tag = @"edit_profile_save";
         cacheTTL = 0;
+    } else if (reqMethod == 1 && c.count == 5 && [c[3] isEqualToString:@"accounts"] &&
+               [c[4] isEqualToString:@"logout"]) {
+        mode = 13;
+        tag = @"accounts_logout";
+        cacheTTL = 0;
     } else if (c.count == 4 && [c[3] isEqualToString:@"news"]) {
         mode = 0;
         wwwPath = @"/api/v1/news/";
@@ -5504,6 +5909,23 @@ static id OIFTryBridgeRequest(id req, id cbQ, id startH, id respH, id recvH, id 
                     }
                     return;
                 }
+            } else if (mode == 13) {
+                NSHTTPCookieStorage *storage = [NSHTTPCookieStorage sharedHTTPCookieStorage];
+                for (NSHTTPCookie *ck in [[storage cookies] copy]) {
+                    if ([ck.domain rangeOfString:@"instagram.com" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                        [storage deleteCookie:ck];
+                    }
+                }
+                [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"OIFCachedWebTokens"];
+                NSString *cachePath = OIFMainFeedCachePath();
+                if (cachePath.length) {
+                    [[NSFileManager defaultManager] removeItemAtPath:cachePath error:nil];
+                }
+                @synchronized(gOIFBridgeCache) { [gOIFBridgeCache removeAllObjects]; }
+                @synchronized(gOIFStoryReelCache) { [gOIFStoryReelCache removeAllObjects]; }
+                gOIFDidShowColdCache = NO;
+                outData = [@"{\"status\":\"ok\",\"login_nonce\":\"\"}" dataUsingEncoding:NSUTF8StringEncoding];
+                code = 200;
             }
 
             if (!outData.length) return;

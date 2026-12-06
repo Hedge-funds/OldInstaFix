@@ -1135,10 +1135,23 @@ static UIImage *OIFIconDock(NSInteger idx) {
     }
 }
 
+static NSMutableDictionary<NSString *, NSNumber *> *OIFReelSavedCache(void) {
+    static NSMutableDictionary *cache = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
+    return cache;
+}
+
 - (void)configureWithFeedItem:(id)feedItem isMuted:(BOOL)muted isPaused:(BOOL)paused {
     if (!feedItem) return;
     _isLiked = OIFOvInvokeBool(feedItem, "hasLiked");
     [_likeBtn setImage:OIFIconHeart(_isLiked) forState:UIControlStateNormal];
+
+    NSString *rawPK = [OIFOvInvokeObj(feedItem, "pk") description] ?: @"";
+    NSString *numPK = [[rawPK componentsSeparatedByString:@"_"] firstObject] ?: rawPK;
+    NSNumber *cachedSave = numPK.length ? OIFReelSavedCache()[numPK] : nil;
+    _isSaved = cachedSave ? [cachedSave boolValue] : OIFOvInvokeBool(feedItem, "hasSaved");
+    [_saveBtn setImage:OIFIconBookmark(_isSaved) forState:UIControlStateNormal];
 
     NSInteger likes = OIFOvInvokeInt(feedItem, "likeCount");
     NSInteger comments = OIFOvInvokeInt(feedItem, "commentCount");
@@ -1360,9 +1373,92 @@ extern void OIFSetFNFAudioRate(float rate);
 }
 
 - (void)onSaveTap {
-    _isSaved = !_isSaved;
-    [_saveBtn setImage:OIFIconBookmark(_isSaved) forState:UIControlStateNormal];
+    id sc = self.sectionController;
+    id item = sc ? OIFOvInvokeObj(sc, "_feedItem") : nil;
+    NSString *rawPK = [OIFOvInvokeObj(item, "pk") description] ?: @"";
+    NSString *numPK = [[rawPK componentsSeparatedByString:@"_"] firstObject] ?: rawPK;
+    if (!numPK.length) return;
+
+    BOOL nextSaved = !_isSaved;
+    _isSaved = nextSaved;
+    OIFReelSavedCache()[numPK] = @(nextSaved);
+    [_saveBtn setImage:OIFIconBookmark(nextSaved) forState:UIControlStateNormal];
     [self animateBounce:_saveBtn];
+
+    SEL setSavedSel = sel_registerName("setHasSaved:");
+    if (item && [item respondsToSelector:setSavedSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(item, setSavedSel, nextSaved);
+    }
+
+    NSString *action = nextSaved ? @"save" : @"unsave";
+    NSString *urlStr = [NSString stringWithFormat:@"https://i.instagram.com/api/v1/media/%@/%@/", numPK, action];
+    __weak typeof(self) ws = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSString *uid = @"", *sess = @"", *csrf = @"", *mid = @"";
+        for (NSHTTPCookie *ck in [[NSHTTPCookieStorage sharedHTTPCookieStorage] cookies]) {
+            if ([ck.domain rangeOfString:@"instagram.com" options:NSCaseInsensitiveSearch].location == NSNotFound || !ck.value.length) continue;
+            if ([ck.name isEqualToString:@"ds_user_id"] && !uid.length) uid = ck.value;
+            else if ([ck.name isEqualToString:@"sessionid"] && !sess.length) sess = ck.value;
+            else if ([ck.name isEqualToString:@"csrftoken"] && !csrf.length) csrf = ck.value;
+            else if ([ck.name isEqualToString:@"mid"] && !mid.length) mid = ck.value;
+        }
+        NSString *guid = [[[UIDevice currentDevice] identifierForVendor] UUIDString] ?: @"00000000-0000-0000-0000-000000000000";
+        NSString *bearer = nil;
+        if (uid.length && sess.length) {
+            NSData *jb = [NSJSONSerialization dataWithJSONObject:@{@"ds_user_id": uid, @"sessionid": sess} options:0 error:nil];
+            if (jb.length) bearer = [@"Bearer IGT:2:" stringByAppendingString:[jb base64EncodedStringWithOptions:0]];
+        }
+
+        NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+        rq.HTTPMethod = @"POST";
+        NSString *bodyStr = [NSString stringWithFormat:@"module_name=clips_viewer_clips_tab&media_id=%@&_uid=%@&_uuid=%@&_csrftoken=%@", numPK, uid, guid, csrf];
+        rq.HTTPBody = [bodyStr dataUsingEncoding:NSUTF8StringEncoding];
+        [rq setValue:@"application/x-www-form-urlencoded; charset=UTF-8" forHTTPHeaderField:@"Content-Type"];
+        [rq setValue:@"Instagram 312.0.0.22.114 (iPhone14,3; iOS 17_2; en_US; en; scale=3.00; 1284x2778; 550915295)" forHTTPHeaderField:@"User-Agent"];
+        [rq setValue:@"124024574287414" forHTTPHeaderField:@"X-IG-App-ID"];
+        [rq setValue:@"3brTvw==" forHTTPHeaderField:@"X-IG-Capabilities"];
+        [rq setValue:guid forHTTPHeaderField:@"X-IG-Device-ID"];
+        if (uid.length) [rq setValue:uid forHTTPHeaderField:@"IG-U-DS-USER-ID"];
+        if (mid.length) [rq setValue:mid forHTTPHeaderField:@"X-MID"];
+        if (csrf.length) [rq setValue:csrf forHTTPHeaderField:@"X-CSRFToken"];
+        if (bearer.length) [rq setValue:bearer forHTTPHeaderField:@"Authorization"];
+
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.HTTPShouldSetCookies = NO;
+        cfg.timeoutIntervalForRequest = 12.0;
+        NSURLSession *sObj = [NSURLSession sessionWithConfiguration:cfg];
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSData *raw = nil;
+        __block NSInteger code = 0;
+        __block NSError *err = nil;
+        [[sObj dataTaskWithRequest:rq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+            raw = d;
+            code = [r isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)r).statusCode : 0;
+            err = e;
+            dispatch_semaphore_signal(sem);
+        }] resume];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12.0 * NSEC_PER_SEC)));
+        [sObj finishTasksAndInvalidate];
+
+        BOOL ok = NO;
+        if (code == 200 && raw.length > 0) {
+            id j = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+            ok = ([j isKindOfClass:[NSDictionary class]] && [[j[@"status"] description] isEqualToString:@"ok"]);
+        }
+        if (!ok) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                OIFReelSavedCache()[numPK] = @(!nextSaved);
+                OIFReelsOverlayView *st = ws;
+                if (!st) return;
+                id curItem = OIFOvInvokeObj(st.sectionController, "_feedItem");
+                NSString *curPK = [[[OIFOvInvokeObj(curItem, "pk") description] componentsSeparatedByString:@"_"] firstObject] ?: @"";
+                if ([curPK isEqualToString:numPK]) {
+                    st.isSaved = !nextSaved;
+                    [st.saveBtn setImage:OIFIconBookmark(!nextSaved) forState:UIControlStateNormal];
+                }
+            });
+        }
+    });
 }
 
 - (void)onMenuTap {

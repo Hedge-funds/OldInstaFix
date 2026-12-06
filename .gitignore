@@ -1,5 +1,6 @@
 /.theos/
 /packages/
+/backups/
 /diagnostics/
 *.bak*
 *.debug_bak*

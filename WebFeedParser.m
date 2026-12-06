@@ -73,6 +73,27 @@ static NSDictionary *NormalizeMediaForV75(NSDictionary *raw) {
         if (!m[@"original_height"] && first[@"height"]) m[@"original_height"] = first[@"height"];
     }
 
+    if ([m[@"carousel_media"] isKindOfClass:[NSArray class]] && [m[@"carousel_media"] count]) {
+        NSArray *rawCarousel = (NSArray *)m[@"carousel_media"];
+        NSMutableArray *normCarousel = [NSMutableArray arrayWithCapacity:rawCarousel.count];
+        for (id sub in rawCarousel) {
+            if (![sub isKindOfClass:[NSDictionary class]]) continue;
+            NSMutableDictionary *ns = [NormalizeMediaForV75((NSDictionary *)sub) mutableCopy];
+            if (pk.length && !AsString(ns[@"carousel_parent_id"]).length) {
+                ns[@"carousel_parent_id"] = pk;
+            }
+            [normCarousel addObject:[ns copy]];
+        }
+        m[@"carousel_media"] = normCarousel;
+        m[@"carousel_media_count"] = @(normCarousel.count);
+        if (normCarousel.count) {
+            NSDictionary *firstSub = normCarousel.firstObject;
+            if (!m[@"image_versions2"] && firstSub[@"image_versions2"]) m[@"image_versions2"] = firstSub[@"image_versions2"];
+            if (!m[@"original_width"] && firstSub[@"original_width"]) m[@"original_width"] = firstSub[@"original_width"];
+            if (!m[@"original_height"] && firstSub[@"original_height"]) m[@"original_height"] = firstSub[@"original_height"];
+        }
+    }
+
     id cap = m[@"caption"];
     if ([cap isKindOfClass:[NSString class]]) {
         NSMutableDictionary *c = [@{@"text": cap, @"pk": pk ?: @"1", @"created_at": m[@"taken_at"]} mutableCopy];
